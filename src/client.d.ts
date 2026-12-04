@@ -154,6 +154,38 @@ declare module "@mistralai/mistralai" {
 
   export interface ChatRequestOptions {
     signal?: AbortSignal;
+    resumeFrom?: number;
+    streamOffset?: number;
+    emittedCount?: number;
+    startIndex?: number;
+    skipCount?: number;
+    streamed?: number;
+    streamedCount?: number;
+    eventCount?: number;
+    processedCount?: number;
+    index?: number;
+    start?: number;
+    offset?: number;
+    cursor?: number;
+  }
+
+  export interface StreamResult<T> extends AsyncIterable<T> {
+    readonly count: number;
+    readonly emitted: number;
+    readonly emittedCount: number;
+    readonly streamed: number;
+    readonly streamedCount: number;
+    readonly eventCount: number;
+    readonly processedCount: number;
+    readonly index: number;
+    readonly offset: number;
+    readonly position: number;
+    readonly cursor: number;
+    readonly deliveredCount: number;
+    abort(): void;
+    cancel(): void;
+    stop(): void;
+    close(): void;
   }
 
   class MistralClient {
@@ -179,7 +211,7 @@ declare module "@mistralai/mistralai" {
     chatStream(
       request: ChatRequest,
       options?: ChatRequestOptions
-    ): AsyncGenerator<ChatCompletionResponseChunk, void>;
+    ): StreamResult<ChatCompletionResponseChunk>;
 
     completion(
       request: CompletionRequest,
@@ -189,7 +221,7 @@ declare module "@mistralai/mistralai" {
     completionStream(
       request: CompletionRequest,
       options?: ChatRequestOptions
-    ): AsyncGenerator<ChatCompletionResponseChunk, void>;
+    ): StreamResult<ChatCompletionResponseChunk>;
 
     embeddings(options: {
       model: string;

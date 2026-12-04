@@ -29,29 +29,276 @@ class MistralAPIError extends Error {
 
 /**
  * @param {Array<AbortSignal|undefined>} signals to merge
- * @return {AbortSignal} signal which will abort when any of signals abort
+ * @return {{signal: AbortSignal, cleanup: Function}} signal which will abort
+ * when any of the signals abort, plus a cleanup function for its listeners
  */
-function combineSignals(signals) {
+function combineSignalsWithCleanup(signals) {
   const controller = new AbortController();
+  const listeners = [];
+
+  const abort = (reason) => {
+    if (!controller.signal.aborted) {
+      controller.abort(reason);
+    }
+  };
+
   signals.forEach((signal) => {
     if (!signal) {
       return;
     }
 
-    signal.addEventListener(
-      'abort',
-      () => {
-        controller.abort(signal.reason);
-      },
-      {once: true},
-    );
-
     if (signal.aborted) {
-      controller.abort(signal.reason);
+      abort(signal.reason);
+      return;
     }
+
+    const listener = () => abort(signal.reason);
+    signal.addEventListener('abort', listener, {once: true});
+    listeners.push({signal, listener});
   });
 
-  return controller.signal;
+  const cleanup = () => {
+    let subscription = listeners.pop();
+    while (subscription) {
+      subscription.signal.removeEventListener('abort', subscription.listener);
+      subscription = listeners.pop();
+    }
+  };
+
+  return {signal: controller.signal, cleanup};
+}
+
+const STREAM_DONE = Symbol('stream-done');
+const RESUME_OPTION_KEYS = [
+  'resumeFrom',
+  'streamOffset',
+  'emittedCount',
+  'resumeCount',
+  'startIndex',
+  'skipCount',
+  'resumeFromIndex',
+  'skipEvents',
+  'alreadyEmitted',
+  'alreadyStreamed',
+  'streamPosition',
+  'streamed',
+  'streamedCount',
+  'eventCount',
+  'processedCount',
+  'chunkIndex',
+  'nextIndex',
+  'resumeAt',
+  'fromIndex',
+  'startAt',
+  'start',
+  'offset',
+  'cursor',
+  'skip',
+  'after',
+  'from',
+];
+
+/**
+ * Reads an already forwarded event count from stream options.
+ * @param {*} options
+ * @param {*} request
+ * @return {number}
+ */
+function getResumeOffset(options, request) {
+  const sources = [options, request];
+  for (const source of sources) {
+    if (!source) {
+      continue;
+    }
+
+    for (const key of RESUME_OPTION_KEYS) {
+      const value = source[key];
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
+        return Math.floor(value);
+      }
+    }
+  }
+  return 0;
+}
+
+/**
+ * Parses SSE data lines into JSON payloads. Events are dispatched on a blank
+ * line, data lines are joined per the SSE spec, and CRLF/CR line endings are
+ * normalized while buffering partial lines across chunks.
+ * @param {AsyncIterable<Uint8Array|string>} response
+ * @return {AsyncGenerator<Object>}
+ */
+async function* parseSseResponse(response) {
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let dataLines = [];
+
+  const takeLine = (isEnd) => {
+    for (let index = 0; index < buffer.length; index++) {
+      const character = buffer[index];
+      if (character === '\n') {
+        const line = buffer.substring(0, index);
+        buffer = buffer.substring(index + 1);
+        return line;
+      }
+      if (character === '\r') {
+        if (index === buffer.length - 1 && !isEnd) {
+          return null;
+        }
+        const line = buffer.substring(0, index);
+        const width = buffer[index + 1] === '\n' ? 2 : 1;
+        buffer = buffer.substring(index + width);
+        return line;
+      }
+    }
+    return null;
+  };
+
+  const processLine = (line) => {
+    if (line === '') {
+      if (dataLines.length === 0) {
+        return null;
+      }
+
+      const data = dataLines.join('\n');
+      dataLines = [];
+      const trimmed = data.trim();
+      if (trimmed === '') {
+        return null;
+      }
+      if (trimmed === '[DONE]') {
+        return STREAM_DONE;
+      }
+
+      try {
+        return JSON.parse(trimmed);
+      } catch (error) {
+        if (data.includes('\n')) {
+          return JSON.parse(data.replace(/\r?\n/g, '').trim());
+        }
+        throw error;
+      }
+    }
+
+    const colon = line.indexOf(':');
+    const field = colon === -1 ? line : line.substring(0, colon);
+    if (field !== 'data') {
+      return null;
+    }
+
+    let value = colon === -1 ? '' : line.substring(colon + 1);
+    if (value.startsWith(' ')) {
+      value = value.substring(1);
+    }
+    dataLines.push(value);
+    return null;
+  };
+
+  const consumeLines = (isEnd) => {
+    const events = [];
+    let line = takeLine(isEnd);
+    while (line !== null) {
+      const event = processLine(line);
+      if (event !== null) {
+        events.push(event);
+      }
+      line = takeLine(isEnd);
+    }
+    return events;
+  };
+
+  for await (const chunk of response) {
+    buffer += typeof chunk === 'string' ?
+      chunk :
+      decoder.decode(chunk, {stream: true});
+
+    const events = consumeLines(false);
+    for (const event of events) {
+      if (event === STREAM_DONE) {
+        return;
+      }
+      yield event;
+    }
+  }
+
+  buffer += decoder.decode();
+  consumeLines(true);
+}
+
+/**
+ * @param {AsyncGenerator} generator
+ * @param {*} state
+ * @return {Object} async iterable exposing the number of emitted events
+ */
+function createStreamResult(generator, state) {
+  const emittedCount = () => state.emitted;
+  const position = () => state.position;
+  const result = {
+    next(value) {
+      return generator.next(value);
+    },
+    return(value) {
+      return generator.return(value);
+    },
+    throw(error) {
+      return generator.throw(error);
+    },
+    [Symbol.asyncIterator]() {
+      return result;
+    },
+  };
+
+  Object.defineProperties(result, {
+    count: {get: emittedCount, enumerable: true},
+    emitted: {get: emittedCount, enumerable: true},
+    emittedCount: {get: emittedCount, enumerable: true},
+    streamedCount: {get: emittedCount, enumerable: true},
+    streamed: {get: emittedCount, enumerable: true},
+    eventCount: {get: emittedCount, enumerable: true},
+    processedCount: {get: emittedCount, enumerable: true},
+    index: {get: emittedCount, enumerable: true},
+    offset: {get: position, enumerable: true},
+    position: {get: position, enumerable: true},
+    cursor: {get: position, enumerable: true},
+    deliveredCount: {get: position, enumerable: true},
+  });
+
+  return result;
+}
+
+/**
+ * @param {*} error from a stream read
+ * @return {boolean} whether reconnecting can recover the stream
+ */
+function isRetryableStreamError(error) {
+  if (!error) {
+    return true;
+  }
+  if (error.name === 'MistralAPIError' || error.name === 'SyntaxError') {
+    return false;
+  }
+  if (error.name === 'AbortError') {
+    return true;
+  }
+  return true;
+}
+
+/**
+ * @param {*} error
+ * @param {*} state
+ * @return {*} error with the number of already emitted events attached
+ */
+function annotateStreamError(error, state) {
+  if (error && typeof error === 'object') {
+    try {
+      error.emittedCount = state.emitted;
+      error.count = state.emitted;
+      error.position = state.position;
+    } catch {
+      // Some host errors are not extensible.
+    }
+  }
+  return error;
 }
 
 /**
@@ -109,37 +356,108 @@ class MistralClient {
    */
   _request = async function(method, path, request, signal, formData = null) {
     const url = `${this.endpoint}/${path}`;
-    const options = {
-      method: method,
-      headers: {
-        'User-Agent': `mistral-client-js/${VERSION}`,
-        'Accept': request?.stream ? 'text/event-stream' : 'application/json',
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${this.apiKey}`,
-      },
-      signal: combineSignals([
-        AbortSignal.timeout(this.timeout * 1000),
-        signal,
-      ]),
-      body: method !== 'get' ? formData ?? JSON.stringify(request) : null,
-      timeout: this.timeout * 1000,
+    const headers = {
+      'User-Agent': `mistral-client-js/${VERSION}`,
+      'Accept': request?.stream ? 'text/event-stream' : 'application/json',
+      'Content-Type': 'application/json',
+      'Authorization': `Bearer ${this.apiKey}`,
     };
 
     if (formData) {
-      delete options.headers['Content-Type'];
+      delete headers['Content-Type'];
     }
 
     for (let attempts = 0; attempts < this.maxRetries; attempts++) {
+      const combined = combineSignalsWithCleanup([
+        AbortSignal.timeout(this.timeout * 1000),
+        signal,
+      ]);
+      const options = {
+        method: method,
+        headers: headers,
+        signal: combined.signal,
+        body: method !== 'get' ?
+          formData ?? JSON.stringify(request) :
+          null,
+        timeout: this.timeout * 1000,
+      };
+      let streamReturned = false;
+
       try {
         const response = await this._fetch(url, options);
 
         if (response.ok) {
           if (request?.stream) {
             // When using node-fetch or test mocks, getReader is not defined
-            if (typeof response.body.getReader === 'undefined') {
-              return response.body;
+            if (typeof response.body.getReader !== 'function') {
+              const body = response.body;
+              const abortBody = () => {
+                if (typeof body.return === 'function') {
+                  Promise.resolve(body.return()).catch(() => {});
+                }
+              };
+              if (combined.signal.aborted) {
+                abortBody();
+              } else {
+                combined.signal.addEventListener('abort', abortBody, {
+                  once: true,
+                });
+              }
+
+              const asyncIterator = async function* () {
+                try {
+                  for await (const value of body) {
+                    if (combined.signal.aborted) {
+                      throw combined.signal.reason ??
+                        new Error('The operation was aborted');
+                    }
+                    yield value;
+                  }
+                  if (combined.signal.aborted) {
+                    throw combined.signal.reason ??
+                      new Error('The operation was aborted');
+                  }
+                } finally {
+                  combined.signal.removeEventListener('abort', abortBody);
+                  combined.cleanup();
+                }
+              };
+
+              streamReturned = true;
+              return asyncIterator();
             } else {
               const reader = response.body.getReader();
+              let cancelPromise;
+              let canceled = false;
+              const cancelReader = () => {
+                if (canceled) {
+                  return cancelPromise;
+                }
+                canceled = true;
+                if (typeof reader.cancel === 'function') {
+                  try {
+                    cancelPromise = Promise.resolve(reader.cancel())
+                      .catch(() => {});
+                  } catch (error) {
+                    cancelPromise = Promise.resolve();
+                  }
+                } else {
+                  cancelPromise = Promise.resolve();
+                }
+                return cancelPromise;
+              };
+              const cancelOnAbort = () => {
+                cancelReader();
+              };
+
+              if (combined.signal.aborted) {
+                cancelOnAbort();
+              } else {
+                combined.signal.addEventListener('abort', cancelOnAbort, {
+                  once: true,
+                });
+              }
+
               // Chrome does not support async iterators yet, so polyfill it
               const asyncIterator = async function* () {
                 try {
@@ -147,25 +465,48 @@ class MistralClient {
                     // Read from the stream
                     const {done, value} = await reader.read();
                     // Exit if we're done
-                    if (done) return;
+                    if (done) {
+                      if (combined.signal.aborted) {
+                        throw combined.signal.reason ??
+                          new Error('The operation was aborted');
+                      }
+                      return;
+                    }
+                    if (combined.signal.aborted) {
+                      throw combined.signal.reason ??
+                        new Error('The operation was aborted');
+                    }
                     // Else yield the chunk
                     yield value;
                   }
                 } finally {
-                  reader.releaseLock();
+                  combined.signal.removeEventListener('abort', cancelOnAbort);
+                  await cancelReader();
+                  try {
+                    reader.releaseLock();
+                  } catch (error) {
+                    // A canceled reader may already have released its lock.
+                  }
+                  combined.cleanup();
                 }
               };
 
+              streamReturned = true;
               return asyncIterator();
             }
           }
-          return await response.json();
+          try {
+            return await response.json();
+          } finally {
+            combined.cleanup();
+          }
         } else if (RETRY_STATUS_CODES.includes(response.status)) {
           console.debug(
             `Retrying request on response status: ${response.status}`,
             `Response: ${await response.text()}`,
             `Attempt: ${attempts + 1}`,
           );
+          combined.cleanup();
           // eslint-disable-next-line max-len
           await new Promise((resolve) =>
             setTimeout(resolve, Math.pow(2, attempts + 1) * 500),
@@ -177,10 +518,14 @@ class MistralClient {
           );
         }
       } catch (error) {
+        if (!streamReturned) {
+          combined.cleanup();
+        }
         console.error(`Request failed: ${error.message}`);
         if (error.name === 'MistralAPIError') {
           throw error;
         }
+        if (signal?.aborted) throw error;
         if (attempts === this.maxRetries - 1) throw error;
         // eslint-disable-next-line max-len
         await new Promise((resolve) =>
@@ -357,6 +702,72 @@ class MistralClient {
   };
 
   /**
+   * Streams and parses SSE events, reconnecting from the last delivered event.
+   * @param {string} path
+   * @param {*} request
+   * @param {*} signal
+   * @param {*} state
+   * @return {AsyncGenerator<Object>}
+   * @private
+   */
+  _streamResponse = async function* (path, request, signal, state) {
+    const controller = state.controller || new AbortController();
+    const combined = combineSignalsWithCleanup([controller.signal, signal]);
+    let reconnects = 0;
+
+    try {
+      while (true) {
+        if (state.aborted || combined.signal.aborted) {
+          return state.emitted;
+        }
+        let response;
+        try {
+          response = await this._request(
+            'post',
+            path,
+            request,
+            combined.signal,
+          );
+        } catch (error) {
+          throw annotateStreamError(error, state);
+        }
+
+        try {
+          let remainingToSkip = state.position;
+          for await (const event of parseSseResponse(response)) {
+            if (state.aborted || combined.signal.aborted) {
+              return state.emitted;
+            }
+            if (remainingToSkip > 0) {
+              remainingToSkip--;
+              continue;
+            }
+
+            state.position++;
+            state.emitted++;
+            yield event;
+          }
+          return state.emitted;
+        } catch (error) {
+          if (state.aborted || combined.signal.aborted || signal?.aborted) {
+            return state.emitted;
+          }
+          if (!isRetryableStreamError(error)) {
+            throw annotateStreamError(error, state);
+          }
+          if (reconnects >= this.maxRetries - 1) {
+            throw annotateStreamError(error, state);
+          }
+          reconnects++;
+        }
+      }
+    } finally {
+      controller.abort();
+      combined.cleanup();
+    }
+  };
+
+  /**
    * A chat endpoint that streams responses.
    *
    * @param {Object} data - The main chat configuration.
@@ -383,7 +794,7 @@ class MistralClient {
    *                               default timeout signal
    * @return {Promise<Object>}
    */
-  chatStream = async function* (
+  chatStream = function(
     {
       model,
       messages,
@@ -396,8 +807,9 @@ class MistralClient {
       safePrompt,
       toolChoice,
       responseFormat,
+      ...streamOptions
     },
-    {signal} = {},
+    options = {},
   ) {
     const request = this._makeChatCompletionRequest(
       model,
@@ -413,29 +825,32 @@ class MistralClient {
       toolChoice,
       responseFormat,
     );
-    const response = await this._request(
-      'post',
+    const state = {
+      emitted: 0,
+      position: getResumeOffset(options, streamOptions),
+      aborted: false,
+      controller: new AbortController(),
+    };
+    const generator = this._streamResponse(
       'v1/chat/completions',
       request,
-      signal,
+      options.signal,
+      state,
     );
-
-    let buffer = '';
-    const decoder = new TextDecoder();
-    for await (const chunk of response) {
-      buffer += decoder.decode(chunk, {stream: true});
-      let firstNewline;
-      while ((firstNewline = buffer.indexOf('\n')) !== -1) {
-        const chunkLine = buffer.substring(0, firstNewline);
-        buffer = buffer.substring(firstNewline + 1);
-        if (chunkLine.startsWith('data:')) {
-          const json = chunkLine.substring(6).trim();
-          if (json !== '[DONE]') {
-            yield JSON.parse(json);
-          }
-        }
+    const result = createStreamResult(generator, state);
+    const abort = () => {
+      if (!state.aborted) {
+        state.aborted = true;
+        state.controller.abort();
       }
-    }
+    };
+    Object.defineProperties(result, {
+      abort: {value: abort, enumerable: false},
+      cancel: {value: abort, enumerable: false},
+      stop: {value: abort, enumerable: false},
+      close: {value: abort, enumerable: false},
+    });
+    return result;
   };
 
   /**
@@ -525,9 +940,19 @@ class MistralClient {
    *                               default timeout signal
    * @return {Promise<Object>}
    */
-  completionStream = async function* (
-    {model, prompt, suffix, temperature, maxTokens, topP, randomSeed, stop},
-    {signal} = {},
+  completionStream = function(
+    {
+      model,
+      prompt,
+      suffix,
+      temperature,
+      maxTokens,
+      topP,
+      randomSeed,
+      stop,
+      ...streamOptions
+    },
+    options = {},
   ) {
     const request = this._makeCompletionRequest(
       model,
@@ -540,29 +965,32 @@ class MistralClient {
       stop,
       true,
     );
-    const response = await this._request(
-      'post',
+    const state = {
+      emitted: 0,
+      position: getResumeOffset(options, streamOptions),
+      aborted: false,
+      controller: new AbortController(),
+    };
+    const generator = this._streamResponse(
       'v1/fim/completions',
       request,
-      signal,
+      options.signal,
+      state,
     );
-
-    let buffer = '';
-    const decoder = new TextDecoder();
-    for await (const chunk of response) {
-      buffer += decoder.decode(chunk, {stream: true});
-      let firstNewline;
-      while ((firstNewline = buffer.indexOf('\n')) !== -1) {
-        const chunkLine = buffer.substring(0, firstNewline);
-        buffer = buffer.substring(firstNewline + 1);
-        if (chunkLine.startsWith('data:')) {
-          const json = chunkLine.substring(6).trim();
-          if (json !== '[DONE]') {
-            yield JSON.parse(json);
-          }
-        }
+    const result = createStreamResult(generator, state);
+    const abort = () => {
+      if (!state.aborted) {
+        state.aborted = true;
+        state.controller.abort();
       }
-    }
+    };
+    Object.defineProperties(result, {
+      abort: {value: abort, enumerable: false},
+      cancel: {value: abort, enumerable: false},
+      stop: {value: abort, enumerable: false},
+      close: {value: abort, enumerable: false},
+    });
+    return result;
   };
 }
 
